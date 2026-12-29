@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net"
 	"os"
 	"testing"
 )
@@ -45,5 +48,112 @@ func TestDefaultValues(t *testing.T) {
 	}
 	if flagSocksAddr != "127.0.0.1:1055" {
 		t.Errorf("expected default socks-addr '127.0.0.1:1055', got '%s'", flagSocksAddr)
+	}
+}
+
+// fakeLookup is a hermetic ipLookup stub: canned answers, hit counting,
+// zero network access.
+type fakeLookup struct {
+	ips  []net.IPAddr
+	err  error
+	hits int
+}
+
+func (f *fakeLookup) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr, error) {
+	f.hits++
+	return f.ips, f.err
+}
+
+func withLookup(t *testing.T, fl *fakeLookup) {
+	t.Helper()
+	old := tailnetResolver
+	tailnetResolver = fl
+	t.Cleanup(func() { tailnetResolver = old })
+}
+
+func ip4(a, b, c, d byte) []net.IPAddr {
+	return []net.IPAddr{ {IP: net.IPv4(a, b, c, d)} }
+}
+
+// A target already given as an IP must pass through untouched; the
+// resolver must not be consulted.
+func TestResolveTailnetTargetPassesThroughIPs(t *testing.T) {
+	fl := &fakeLookup{err: errors.New("must not be called")}
+	withLookup(t, fl)
+	got := resolveTailnetTarget(context.Background(), "100.90.90.90:22")
+	if got != "100.90.90.90:22" {
+		t.Fatalf("IP target changed: %q", got)
+	}
+	if fl.hits != 0 {
+		t.Fatalf("resolver consulted %d times for an IP target", fl.hits)
+	}
+}
+
+// Names outside .ts.net keep the previous behavior (passed to tsnet
+// as-given, resolver untouched).
+func TestResolveTailnetTargetPassesThroughNonTailnet(t *testing.T) {
+	fl := &fakeLookup{err: errors.New("must not be called")}
+	withLookup(t, fl)
+	got := resolveTailnetTarget(context.Background(), "example.com:443")
+	if got != "example.com:443" {
+		t.Fatalf("non-tailnet target changed: %q", got)
+	}
+	if fl.hits != 0 {
+		t.Fatalf("resolver consulted %d times for a non-tailnet target", fl.hits)
+	}
+}
+
+// A .ts.net hostname with an A record resolves to the IPv4 dial target.
+func TestResolveTailnetTargetPrefersIPv4(t *testing.T) {
+	fl := &fakeLookup{ips: []net.IPAddr{
+		{IP: net.ParseIP("fd7a:115c:a1e0::1")},
+		{IP: net.IPv4(100, 90, 90, 90)},
+	}}
+	withLookup(t, fl)
+	got := resolveTailnetTarget(context.Background(), "host.example.ts.net:443")
+	if got != "100.90.90.90:443" {
+		t.Fatalf("expected IPv4 dial target, got %q", got)
+	}
+}
+
+// IPv6-only answers still resolve instead of failing the dial.
+func TestResolveTailnetTargetFallsBackToIPv6(t *testing.T) {
+	fl := &fakeLookup{ips: []net.IPAddr{{IP: net.ParseIP("fd7a:115c:a1e0::1")}}}
+	withLookup(t, fl)
+	got := resolveTailnetTarget(context.Background(), "host.example.ts.net:22")
+	if got != "[fd7a:115c:a1e0::1]:22" {
+		t.Fatalf("expected IPv6 dial target, got %q", got)
+	}
+}
+
+// Lookup failure passes the target through unchanged so tsnet keeps its
+// original behavior rather than inventing a target.
+func TestResolveTailnetTargetKeepsUnresolvableName(t *testing.T) {
+	fl := &fakeLookup{err: errors.New("nx")}
+	withLookup(t, fl)
+	got := resolveTailnetTarget(context.Background(), "missing.example.ts.net:22")
+	if got != "missing.example.ts.net:22" {
+		t.Fatalf("unresolvable target changed: %q", got)
+	}
+}
+
+func TestResolveTailnetTargetKeepsEmptyAnswer(t *testing.T) {
+	fl := &fakeLookup{}
+	withLookup(t, fl)
+	got := resolveTailnetTarget(context.Background(), "empty.example.ts.net:22")
+	if got != "empty.example.ts.net:22" {
+		t.Fatalf("empty-answer target changed: %q", got)
+	}
+}
+
+func TestResolveTailnetTargetMalformedAddress(t *testing.T) {
+	fl := &fakeLookup{err: errors.New("must not be called")}
+	withLookup(t, fl)
+	got := resolveTailnetTarget(context.Background(), "no-port-here")
+	if got != "no-port-here" {
+		t.Fatalf("malformed address changed: %q", got)
+	}
+	if fl.hits != 0 {
+		t.Fatalf("resolver consulted %d times for a malformed address", fl.hits)
 	}
 }
