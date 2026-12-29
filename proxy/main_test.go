@@ -72,7 +72,7 @@ func withLookup(t *testing.T, fl *fakeLookup) {
 }
 
 func ip4(a, b, c, d byte) []net.IPAddr {
-	return []net.IPAddr{ {IP: net.IPv4(a, b, c, d)} }
+	return []net.IPAddr{{IP: net.IPv4(a, b, c, d)}}
 }
 
 // A target already given as an IP must pass through untouched; the
@@ -155,5 +155,107 @@ func TestResolveTailnetTargetMalformedAddress(t *testing.T) {
 	}
 	if fl.hits != 0 {
 		t.Fatalf("resolver consulted %d times for a malformed address", fl.hits)
+	}
+}
+
+// peerFirstResolver routing matrix. The netmap lookup wins when it has an
+// acceptable answer; quad-100 loopback answers (hosts-pin poison) are
+// rejected and the system resolver gets the fallback; a public Funnel
+// answer from quad-100 is preserved.
+func TestPeerFirstNetmapWins(t *testing.T) {
+	peer := func(name string) (net.IP, bool) {
+		return net.IPv4(100, 90, 90, 90), true
+	}
+	quad := &fakeLookup{err: errors.New("must not be called")}
+	sys := &fakeLookup{err: errors.New("must not be called")}
+	r := &peerFirstResolver{peerIPs: peer, quad: quad, system: sys}
+
+	_, ip, err := r.Resolve(context.Background(), "host.example.ts.net")
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if ip.String() != "100.90.90.90" {
+		t.Fatalf("unexpected ip %q", ip)
+	}
+	if quad.hits != 0 || sys.hits != 0 {
+		t.Fatalf("fallbacks consulted: quad %d, system %d", quad.hits, sys.hits)
+	}
+}
+
+func TestPeerFirstMissFallsBackToQuad(t *testing.T) {
+	peer := func(name string) (net.IP, bool) { return nil, false }
+	quad := &fakeLookup{ips: ip4(100, 90, 90, 91)}
+	sys := &fakeLookup{err: errors.New("must not be called")}
+	r := &peerFirstResolver{peerIPs: peer, quad: quad, system: sys}
+
+	_, ip, err := r.Resolve(context.Background(), "host.example.ts.net")
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if ip.String() != "100.90.90.91" {
+		t.Fatalf("unexpected ip %q", ip)
+	}
+	if sys.hits != 0 {
+		t.Fatalf("system consulted %d times after quad answered", sys.hits)
+	}
+}
+
+func TestPeerFirstRejectsLoopbackPoison(t *testing.T) {
+	peer := func(name string) (net.IP, bool) { return nil, false }
+	// The hosts-pin scenario: quad-100 answers 127.0.0.1 for the pinned
+	// name; it must be rejected and the system resolver consulted.
+	quad := &fakeLookup{ips: []net.IPAddr{{IP: net.IPv4(127, 0, 0, 1)}}}
+	sys := &fakeLookup{ips: ip4(100, 90, 90, 92)}
+	r := &peerFirstResolver{peerIPs: peer, quad: quad, system: sys}
+
+	_, ip, err := r.Resolve(context.Background(), "host.example.ts.net")
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if ip.String() != "100.90.90.92" {
+		t.Fatalf("expected system fallback, got %q", ip)
+	}
+}
+
+func TestPeerFirstKeepsPublicFunnelAnswer(t *testing.T) {
+	peer := func(name string) (net.IP, bool) { return nil, false }
+	// Funnel names live in the public zone and answer with public IPs;
+	// those are valid and must not be filtered.
+	quad := &fakeLookup{ips: []net.IPAddr{{IP: net.IPv4(203, 0, 113, 7)}}}
+	r := &peerFirstResolver{peerIPs: peer, quad: quad, system: &fakeLookup{err: errors.New("must not be called")}}
+
+	_, ip, err := r.Resolve(context.Background(), "funnel-node.example.ts.net")
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if ip.String() != "203.0.113.7" {
+		t.Fatalf("expected public answer preserved, got %q", ip)
+	}
+}
+
+func TestPeerFirstAllSourcesFail(t *testing.T) {
+	peer := func(name string) (net.IP, bool) { return nil, false }
+	r := &peerFirstResolver{
+		peerIPs: peer,
+		quad:    &fakeLookup{ips: []net.IPAddr{{IP: net.IPv4(127, 0, 0, 1)}}},
+		system:  &fakeLookup{err: errors.New("nx")},
+	}
+	if _, _, err := r.Resolve(context.Background(), "missing.example.ts.net"); err == nil {
+		t.Fatal("expected error when every source fails or is poisoned")
+	}
+}
+
+func TestAcceptableRejectsLoopbackOnly(t *testing.T) {
+	if acceptable(net.IPv4(127, 0, 0, 1)) {
+		t.Fatal("loopback must not be acceptable")
+	}
+	if !acceptable(net.IPv4(100, 90, 90, 90)) {
+		t.Fatal("CGNAT must be acceptable")
+	}
+	if !acceptable(net.IPv4(203, 0, 113, 7)) {
+		t.Fatal("public must be acceptable")
+	}
+	if acceptable(nil) {
+		t.Fatal("nil must not be acceptable")
 	}
 }
