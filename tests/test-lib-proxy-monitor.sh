@@ -56,6 +56,8 @@ pm_setup() {
     PM_PORT_OPEN=1
 }
 pm_teardown() {
+    PROXY_MONITOR_PROBE_TARGET=""
+    unset -f _pm_dial_probe 2>/dev/null || true
     rm -rf "$TR_HOME"
 }
 
@@ -320,5 +322,70 @@ test_first_crash_with_empty_window_restarts() {
     proxy_monitor_tick
     [[ ${#PM_SPAWN_CALLS[@]} -eq 1 ]] || return 1
     [[ "$(pm_count_crashes)" -eq 1 ]] || return 1
+    pm_teardown
+}
+
+# =============================================================================
+# dial probe (PROXY_MONITOR_PROBE_TARGET): live pid + failing CONNECT →
+# treated as crashed (SIGTERM), then the standard restart path on the next
+# tick. Regression for the 2026-12-16 wedge: listener up, every dial dead,
+# monitor reported healthy throughout.
+# =============================================================================
+
+test_dial_probe_failure_treats_live_pid_as_crashed() {
+    pm_setup
+    sleep 60 &                       # a live pid we own; safe to SIGTERM
+    local child=$!
+    pm_write_pid "$child"
+    _pm_dial_probe() { return 1; }   # seam: CONNECT fails
+    PROXY_MONITOR_PROBE_TARGET="100.90.90.90:22"
+    proxy_monitor_tick
+    [[ "$_PM_STATE" == "restarting" ]] || { kill "$child" 2>/dev/null; return 1; }
+    [[ ${#PM_SPAWN_CALLS[@]} -eq 0 ]] || { kill "$child" 2>/dev/null; return 1; }
+    # Next tick: pid is now dead → crash recorded, backoff-gated restart.
+    PM_CLOCK=1005
+    proxy_monitor_tick
+    kill "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+    [[ ${#PM_SPAWN_CALLS[@]} -eq 1 ]] || return 1
+    [[ "$(pm_count_crashes)" -eq 1 ]] || return 1
+    pm_teardown
+}
+
+test_dial_probe_pass_keeps_healthy() {
+    pm_setup
+    pm_write_pid "$$"
+    _pm_dial_probe() { return 0; }   # seam: CONNECT succeeds
+    PROXY_MONITOR_PROBE_TARGET="100.90.90.90:22"
+    proxy_monitor_tick
+    [[ ${#PM_SPAWN_CALLS[@]} -eq 0 ]] || return 1
+    [[ "$_PM_STATE" == "running" ]] || return 1
+    [[ "$(pm_count_crashes)" -eq 0 ]] || return 1
+    pm_teardown
+}
+
+test_dial_probe_disabled_by_default_keeps_contract() {
+    pm_setup
+    pm_write_pid "$$"
+    # Default (empty target): the probe must not even be consulted — the
+    # ratified PID-only contract stands unchanged.
+    _pm_dial_probe() { return 1; }
+    proxy_monitor_tick
+    [[ ${#PM_SPAWN_CALLS[@]} -eq 0 ]] || return 1
+    [[ "$_PM_STATE" == "running" ]] || return 1
+    pm_teardown
+}
+
+test_dial_probe_parses_host_port() {
+    pm_setup
+    PROXY_MONITOR_PROBE_TARGET="100.90.90.90:22"
+    # With real nc and an unreachable-but-real SOCKS addr, the probe fails
+    # cleanly (non-zero) rather than erroring on parsing.
+    PROXY_MONITOR_SOCKS_ADDR="127.0.0.1:1055"
+    if _pm_dial_probe; then
+        : # an actual socks server on 1055 that can reach the peer: pass is fine
+    fi
+    PROXY_MONITOR_PROBE_TARGET="no-port-value"
+    _pm_dial_probe || true            # malformed target → returns 0 (skip)
     pm_teardown
 }

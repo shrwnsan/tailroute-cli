@@ -152,11 +152,16 @@ func main() {
 	log.Println("Shutdown complete")
 }
 
-// tailnetResolver is the resolver used for tailnet-name lookups. The OS
-// resolver is the right default (it honors MagicDNS via accept-dns and any
-// /etc/resolver overrides); tests substitute a resolver that talks to
-// quad-100 directly so they stay green when the OS layer is broken.
-var tailnetResolver = net.DefaultResolver
+// ipLookup is the slice of *net.Resolver that resolveTailnetTarget needs.
+type ipLookup interface {
+	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
+}
+
+// tailnetResolver performs tailnet-name lookups. The production default is
+// net.DefaultResolver, which honors MagicDNS via accept-dns and any
+// /etc/resolver overrides. Tests substitute a fake lookup so the suite
+// runs hermetically, with no tailnet or network access required.
+var tailnetResolver ipLookup = net.DefaultResolver
 
 // resolveTailnetTarget resolves a *.ts.net hostname via tailnetResolver
 // and returns an IP-based target for tsnet to dial, preferring IPv4.

@@ -41,6 +41,17 @@ PROXY_MONITOR_MAX_RESTARTS="${PROXY_MONITOR_MAX_RESTARTS:-3}"
 PROXY_MONITOR_WINDOW="${PROXY_MONITOR_WINDOW:-60}"
 PROXY_MONITOR_BACKOFF_BASE="${PROXY_MONITOR_BACKOFF_BASE:-5}"   # 5s → 10s → 20s
 PROXY_MONITOR_READY_TRIES="${PROXY_MONITOR_READY_TRIES:-15}"    # 15 × 1s port wait
+# Optional liveness dial: "host:port" of a tailnet peer with a reliably
+# open TCP port (e.g. "100.x.y.z:22" for an always-on SSH box). The
+# ratified health check is PID-liveness only, which once reported
+# "healthy" through a wedged proxy that answered nothing (found live
+# 2026-12-16: listener up, every dial failing). When this is set, a live
+# PID that fails a real SOCKS5 CONNECT through 127.0.0.1:1055 is treated
+# as crashed and handed to the standard restart path. Empty keeps the
+# PID-only contract exactly as ratified.
+PROXY_MONITOR_PROBE_TARGET="${PROXY_MONITOR_PROBE_TARGET:-}"
+PROXY_MONITOR_PROBE_TIMEOUT="${PROXY_MONITOR_PROBE_TIMEOUT:-3}"  # seconds
+PROXY_MONITOR_SOCKS_ADDR="${PROXY_MONITOR_SOCKS_ADDR:-127.0.0.1:1055}"
 PROXY_MONITOR_PID=""    # PID of the monitor poll subshell (start/stop below)
 
 # Monitor state (in-memory, inside the monitor poll subshell)
@@ -61,6 +72,23 @@ _PM_PID=""              # PID written by the last restart
 # =============================================================================
 _pm_now() {
     printf '%s' "$SECONDS"
+}
+
+# =============================================================================
+# _pm_dial_probe — Real SOCKS5 CONNECT through the proxy, target-aware
+# =============================================================================
+# Mirrors the ground-truth probe in the ssh wrapper (T-433): a full SOCKS5
+# CONNECT to PROXY_MONITOR_PROBE_TARGET via PM_NC_CMD, not a bare TCP
+# connect. Exercises proxy + tsnet dial + tailnet data path in one probe,
+# so a "listener up, dials dead" wedge is caught. Returns 0 only when the
+# CONNECT completes.
+# =============================================================================
+_pm_dial_probe() {
+    local host port
+    host="${PROXY_MONITOR_PROBE_TARGET%%:*}"
+    port="${PROXY_MONITOR_PROBE_TARGET##*:}"
+    [[ -n "$host" && -n "$port" && "$host" != "$PROXY_MONITOR_PROBE_TARGET" ]] || return 0
+    "$PM_NC_CMD" -X 5 -x "$PROXY_MONITOR_SOCKS_ADDR" -z -w "$PROXY_MONITOR_PROBE_TIMEOUT" "$host" "$port" >/dev/null 2>&1
 }
 
 # =============================================================================
@@ -225,6 +253,17 @@ proxy_monitor_tick() {
 
     # Live proxy: healthy, reset the crash window after sustained uptime.
     if [[ -n "$pid" ]] && "$PM_KILL_CMD" -0 "$pid" 2>/dev/null; then
+        # Optional dial probe (PROXY_MONITOR_PROBE_TARGET): a PID that
+        # listens but cannot complete a real CONNECT is a wedge, not
+        # health. SIGTERM it so the crash path below restarts with the
+        # standard backoff and window guards.
+        if [[ -n "$PROXY_MONITOR_PROBE_TARGET" ]] && ! _pm_dial_probe; then
+            log_error "proxy-monitor: proxy (pid $pid) alive but SOCKS5 dial probe to $PROXY_MONITOR_PROBE_TARGET failed; treating as crashed"
+            _PM_STATE="restarting"
+            "$PM_KILL_CMD" "$pid" 2>/dev/null || true
+            _pm_write_state
+            return 0
+        fi
         if [[ "$_PM_STATE" != "running" ]]; then
             log_info "proxy-monitor: proxy is up (pid $pid)"
         fi
