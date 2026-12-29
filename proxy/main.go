@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -105,8 +106,12 @@ func main() {
 	socksServer := socks5.NewServer(
 		socks5.WithHandshakeTimeout(0), // disable default 10s deadline that kills long-lived connections (SSH KEX)
 		socks5.WithDial(func(ctx context.Context, network, address string) (net.Conn, error) {
-			// Route all traffic through tsnet - this is the key!
-			return server.Dial(ctx, network, address)
+			// Route all traffic through tsnet. tsnet's built-in resolver can
+			// fail MagicDNS name lookups entirely (SOCKS5 reply 4 for every
+			// hostname while IP dials work — observed 2026-12-17 on the
+			// vendored tsnet build), so pre-resolve tailnet names via the OS
+			// resolver and dial the IP. Everything else dials as-given.
+			return server.Dial(ctx, network, resolveTailnetTarget(ctx, address))
 		}),
 		socks5.WithAllowNoAuth(true), // localhost only, no auth needed
 	)
@@ -145,6 +150,43 @@ func main() {
 	}
 
 	log.Println("Shutdown complete")
+}
+
+// tailnetResolver is the resolver used for tailnet-name lookups. The OS
+// resolver is the right default (it honors MagicDNS via accept-dns and any
+// /etc/resolver overrides); tests substitute a resolver that talks to
+// quad-100 directly so they stay green when the OS layer is broken.
+var tailnetResolver = net.DefaultResolver
+
+// resolveTailnetTarget resolves a *.ts.net hostname via tailnetResolver
+// and returns an IP-based target for tsnet to dial, preferring IPv4.
+// Hostnames outside .ts.net, bare IPs, and resolution failures are
+// returned unchanged so behavior for non-tailnet targets stays exactly
+// as before.
+func resolveTailnetTarget(ctx context.Context, address string) string {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || net.ParseIP(host) != nil || !strings.HasSuffix(host, ".ts.net") {
+		return address
+	}
+
+	ips, err := tailnetResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(ips) == 0 {
+		log.Printf("socks5: os-resolve failed for %s: %v; dialing as-given", host, err)
+		return address
+	}
+
+	chosen := ""
+	for _, ip := range ips {
+		if ip.IP.To4() != nil {
+			chosen = net.JoinHostPort(ip.IP.String(), port)
+			break
+		}
+	}
+	if chosen == "" {
+		chosen = net.JoinHostPort(ips[0].IP.String(), port)
+	}
+	log.Printf("socks5: resolved %s -> %s", host, chosen)
+	return chosen
 }
 
 // validateSocksAddr ensures the SOCKS5 bind address is localhost only
