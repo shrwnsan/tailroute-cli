@@ -157,3 +157,62 @@ func TestResolveTailnetTargetMalformedAddress(t *testing.T) {
 		t.Fatalf("resolver consulted %d times for a malformed address", fl.hits)
 	}
 }
+
+// quad100NameResolver routing: tailnet names go to the quad lookup,
+// everything else to the system lookup, IPv4 preferred.
+func TestQuad100ResolverRoutesTailnetToQuad(t *testing.T) {
+	quad := &fakeLookup{ips: ip4(100, 90, 90, 90)}
+	sys := &fakeLookup{err: errors.New("must not be called")}
+	r := &quad100NameResolver{system: sys, quad: quad}
+
+	_, ip, err := r.Resolve(context.Background(), "host.example.ts.net")
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if ip.String() != "100.90.90.90" {
+		t.Fatalf("unexpected ip %q", ip)
+	}
+	if sys.hits != 0 || quad.hits != 1 {
+		t.Fatalf("routing wrong: quad hits %d, system hits %d", quad.hits, sys.hits)
+	}
+}
+
+func TestQuad100ResolverRoutesOtherToSystem(t *testing.T) {
+	quad := &fakeLookup{err: errors.New("must not be called")}
+	sys := &fakeLookup{ips: ip4(93, 184, 216, 34)}
+	r := &quad100NameResolver{system: sys, quad: quad}
+
+	_, ip, err := r.Resolve(context.Background(), "example.com")
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if ip.String() != "93.184.216.34" {
+		t.Fatalf("unexpected ip %q", ip)
+	}
+	if quad.hits != 0 || sys.hits != 1 {
+		t.Fatalf("routing wrong: quad hits %d, system hits %d", quad.hits, sys.hits)
+	}
+}
+
+func TestQuad100ResolverPrefersIPv4(t *testing.T) {
+	quad := &fakeLookup{ips: []net.IPAddr{
+		{IP: net.ParseIP("fd7a:115c:a1e0::1")},
+		{IP: net.IPv4(100, 90, 90, 90)},
+	}}
+	r := &quad100NameResolver{system: &fakeLookup{}, quad: quad}
+
+	_, ip, err := r.Resolve(context.Background(), "host.example.ts.net")
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if ip.To4() == nil || ip.String() != "100.90.90.90" {
+		t.Fatalf("expected IPv4 answer, got %q", ip)
+	}
+}
+
+func TestQuad100ResolverPropagatesErrors(t *testing.T) {
+	r := &quad100NameResolver{system: &fakeLookup{}, quad: &fakeLookup{err: errors.New("nx")}}
+	if _, _, err := r.Resolve(context.Background(), "missing.example.ts.net"); err == nil {
+		t.Fatal("expected error to propagate")
+	}
+}

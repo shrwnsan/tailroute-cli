@@ -105,12 +105,18 @@ func main() {
 	// Create SOCKS5 server with custom dialer that routes through tsnet
 	socksServer := socks5.NewServer(
 		socks5.WithHandshakeTimeout(0), // disable default 10s deadline that kills long-lived connections (SSH KEX)
+		// The socks5 library resolves hostnames itself before dialing; its
+		// default resolver uses the OS, which cannot always resolve
+		// MagicDNS names (VPN transitions wiping /etc/resolver overrides,
+		// tailscale#16558) and then dialing never even happens. Resolve
+		// tailnet names via quad-100 directly.
+		socks5.WithResolver(newQuad100NameResolver()),
 		socks5.WithDial(func(ctx context.Context, network, address string) (net.Conn, error) {
-			// Route all traffic through tsnet. tsnet's built-in resolver can
-			// fail MagicDNS name lookups entirely (SOCKS5 reply 4 for every
-			// hostname while IP dials work — observed 2026-12-17 on the
-			// vendored tsnet build), so pre-resolve tailnet names via the OS
-			// resolver and dial the IP. Everything else dials as-given.
+			// Route all traffic through tsnet. Defense in depth: if a
+			// hostname still reaches the dialer (resolver bypassed or a
+			// library change), pre-resolve it via the OS and dial the IP
+			// rather than letting tsnet's built-in resolver fail the dial
+			// (SOCKS5 reply 4 while IP dials work).
 			return server.Dial(ctx, network, resolveTailnetTarget(ctx, address))
 		}),
 		socks5.WithAllowNoAuth(true), // localhost only, no auth needed
@@ -162,6 +168,55 @@ type ipLookup interface {
 // /etc/resolver overrides. Tests substitute a fake lookup so the suite
 // runs hermetically, with no tailnet or network access required.
 var tailnetResolver ipLookup = net.DefaultResolver
+
+// quad100NameResolver is the socks5 NameResolver for the proxy. MagicDNS
+// names (*.ts.net) resolve by querying tailscaled's local DNS (quad-100,
+// 100.100.100.100) directly, so hostname dials work even when the OS
+// resolver layer is broken (VPN transitions wiping /etc/resolver
+// overrides, tailscale#16558). Every other name resolves via the system.
+type quad100NameResolver struct {
+	system ipLookup
+	quad   ipLookup
+}
+
+func newQuad100NameResolver() *quad100NameResolver {
+	return &quad100NameResolver{
+		system: net.DefaultResolver,
+		quad:   newQuad100DNS(),
+	}
+}
+
+func newQuad100DNS() ipLookup {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, "100.100.100.100:53")
+		},
+	}
+}
+
+// Resolve implements the socks5 NameResolver contract. It prefers IPv4
+// answers because tsnet's dialer handles them most reliably.
+func (r *quad100NameResolver) Resolve(ctx context.Context, name string) (context.Context, net.IP, error) {
+	lookup := r.system
+	if strings.HasSuffix(name, ".ts.net") {
+		lookup = r.quad
+	}
+	ips, err := lookup.LookupIPAddr(ctx, name)
+	if err != nil || len(ips) == 0 {
+		return ctx, nil, err
+	}
+	ip := ips[0].IP
+	for _, candidate := range ips {
+		if candidate.IP.To4() != nil {
+			ip = candidate.IP
+			break
+		}
+	}
+	log.Printf("socks5: resolved %s -> %s", name, ip)
+	return ctx, ip, nil
+}
 
 // resolveTailnetTarget resolves a *.ts.net hostname via tailnetResolver
 // and returns an IP-based target for tsnet to dial, preferring IPv4.
