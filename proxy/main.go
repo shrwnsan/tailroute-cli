@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -108,9 +109,13 @@ func main() {
 		// The socks5 library resolves hostnames itself before dialing; its
 		// default resolver uses the OS, which cannot always resolve
 		// MagicDNS names (VPN transitions wiping /etc/resolver overrides,
-		// tailscale#16558) and then dialing never even happens. Resolve
-		// tailnet names via quad-100 directly.
-		socks5.WithResolver(newQuad100NameResolver()),
+		// tailscale#16558) and then dialing never even happens. Resolution
+		// order: the proxy's own tsnet netmap (in-process peer table,
+		// immune to /etc/hosts pins and OS-layer breakage), then quad-100
+		// with loopback answers filtered (tailscaled merges /etc/hosts
+		// into MagicDNS answers, so a tunnel hosts-pin poisons it), then
+		// the system resolver.
+		socks5.WithResolver(newPeerFirstResolver(server)),
 		socks5.WithDial(func(ctx context.Context, network, address string) (net.Conn, error) {
 			// Route all traffic through tsnet. Defense in depth: if a
 			// hostname still reaches the dialer (resolver bypassed or a
@@ -169,22 +174,139 @@ type ipLookup interface {
 // runs hermetically, with no tailnet or network access required.
 var tailnetResolver ipLookup = net.DefaultResolver
 
-// quad100NameResolver is the socks5 NameResolver for the proxy. MagicDNS
-// names (*.ts.net) resolve by querying tailscaled's local DNS (quad-100,
-// 100.100.100.100) directly, so hostname dials work even when the OS
-// resolver layer is broken (VPN transitions wiping /etc/resolver
-// overrides, tailscale#16558). Every other name resolves via the system.
-type quad100NameResolver struct {
-	system ipLookup
-	quad   ipLookup
+// peerFirstResolver is the socks5 NameResolver for the proxy. Resolution
+// order for a name: the tsnet netmap (the proxy's own in-process peer
+// table — immune to /etc/hosts pins and OS-layer breakage), then quad-100
+// with loopback answers filtered (tailscaled merges /etc/hosts into
+// MagicDNS answers, so a tunnel hosts-pin makes quad-100 answer
+// 127.0.0.1 for the pinned name), then the system resolver. Public
+// Funnel names are preserved: any non-loopback answer is accepted.
+type peerFirstResolver struct {
+	peerIPs func(name string) (net.IP, bool) // tsnet netmap lookup; nil-safe
+	quad    ipLookup
+	system  ipLookup
 }
 
-func newQuad100NameResolver() *quad100NameResolver {
-	return &quad100NameResolver{
-		system: net.DefaultResolver,
-		quad:   newQuad100DNS(),
+func newPeerFirstResolver(server *tsnet.Server) *peerFirstResolver {
+	return &peerFirstResolver{
+		peerIPs: netmapPeerIPs(server),
+		quad:    newQuad100DNS(),
+		system:  net.DefaultResolver,
 	}
 }
+
+// loopbackSet is the filter applied to DNS-sourced answers: a loopback
+// result for a *.ts.net name can only be a hosts-file pin leaking in.
+var loopbackSet = func() *net.IPNet {
+	_, n, _ := net.ParseCIDR("127.0.0.0/8")
+	return n
+}()
+
+// acceptable reports whether an answer is usable for a tailnet name.
+// Loopback is never acceptable; anything else (CGNAT peers, public
+// Funnel names) is.
+func acceptable(ip net.IP) bool {
+	return ip != nil && !loopbackSet.Contains(ip)
+}
+
+// Resolve implements the socks5 NameResolver contract. IPv4 is preferred
+// because tsnet's dialer handles it most reliably.
+func (r *peerFirstResolver) Resolve(ctx context.Context, name string) (context.Context, net.IP, error) {
+	pick := func(ips []net.IPAddr) net.IP {
+		for _, candidate := range ips {
+			if candidate.IP.To4() != nil && acceptable(candidate.IP) {
+				return candidate.IP
+			}
+		}
+		for _, candidate := range ips {
+			if acceptable(candidate.IP) {
+				return candidate.IP
+			}
+		}
+		return nil
+	}
+
+	if r.peerIPs != nil {
+		if ip, ok := r.peerIPs(name); ok && acceptable(ip) {
+			log.Printf("socks5: resolved %s -> %s (netmap)", name, ip)
+			return ctx, ip, nil
+		}
+	}
+
+	ips, err := r.quad.LookupIPAddr(ctx, name)
+	if err == nil {
+		if ip := pick(ips); ip != nil {
+			log.Printf("socks5: resolved %s -> %s (quad-100)", name, ip)
+			return ctx, ip, nil
+		}
+	}
+
+	ips, err = r.system.LookupIPAddr(ctx, name)
+	if err == nil {
+		if ip := pick(ips); ip != nil {
+			log.Printf("socks5: resolved %s -> %s (system)", name, ip)
+			return ctx, ip, nil
+		}
+	}
+
+	log.Printf("socks5: no acceptable answer for %s", name)
+	return ctx, nil, fmt.Errorf("no acceptable address for %s", name)
+}
+
+// netmapPeerIPs returns a lookup that maps a MagicDNS FQDN to the peer's
+// primary tailnet IP using the proxy's own tsnet session, with a short
+// cache. The proxy node's netmap contains every tailnet peer, so this
+// needs no DNS, no OS resolver, and cannot be poisoned by hosts files.
+func netmapPeerIPs(server *tsnet.Server) func(name string) (net.IP, bool) {
+	var (
+		mu      sync.Mutex
+		cache   map[string]net.IP
+		fetched time.Time
+	)
+
+	fetch := func(ctx context.Context) map[string]net.IP {
+		out := map[string]net.IP{}
+		cl, err := server.LocalClient()
+		if err != nil {
+			return out
+		}
+		st, err := cl.Status(ctx)
+		if err != nil {
+			return out
+		}
+		for _, p := range st.Peer {
+			dnsName := strings.TrimSuffix(strings.ToLower(p.DNSName), ".")
+			if dnsName == "" || len(p.TailscaleIPs) == 0 {
+				continue
+			}
+			na := p.TailscaleIPs[0]
+			if na.Is4() {
+				a4 := na.As4()
+				out[dnsName] = net.IP(a4[:])
+			} else {
+				as16 := na.As16()
+				out[dnsName] = net.IP(as16[:])
+			}
+		}
+		return out
+	}
+
+	return func(name string) (net.IP, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		now := time.Now()
+		if cache == nil || now.Sub(fetched) > 30*time.Second {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cache = fetch(ctx)
+			cancel()
+			fetched = now
+		}
+		ip, ok := cache[strings.TrimSuffix(strings.ToLower(name), ".")]
+		return ip, ok
+	}
+}
+
+// quad100NameResolver was replaced by peerFirstResolver.
 
 func newQuad100DNS() ipLookup {
 	return &net.Resolver{
@@ -194,28 +316,6 @@ func newQuad100DNS() ipLookup {
 			return d.DialContext(ctx, network, "100.100.100.100:53")
 		},
 	}
-}
-
-// Resolve implements the socks5 NameResolver contract. It prefers IPv4
-// answers because tsnet's dialer handles them most reliably.
-func (r *quad100NameResolver) Resolve(ctx context.Context, name string) (context.Context, net.IP, error) {
-	lookup := r.system
-	if strings.HasSuffix(name, ".ts.net") {
-		lookup = r.quad
-	}
-	ips, err := lookup.LookupIPAddr(ctx, name)
-	if err != nil || len(ips) == 0 {
-		return ctx, nil, err
-	}
-	ip := ips[0].IP
-	for _, candidate := range ips {
-		if candidate.IP.To4() != nil {
-			ip = candidate.IP
-			break
-		}
-	}
-	log.Printf("socks5: resolved %s -> %s", name, ip)
-	return ctx, ip, nil
 }
 
 // resolveTailnetTarget resolves a *.ts.net hostname via tailnetResolver
