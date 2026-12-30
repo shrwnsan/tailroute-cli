@@ -17,8 +17,14 @@ import (
 	"tailscale.com/tsnet"
 )
 
+// version and buildDate are injected at release build time by
+// proxy/build.sh via -ldflags -X. The fallback default marks bare
+// `go build` output so it can never be mistaken for a release artifact
+// (a stale hardcoded beta string once shipped in the released binary's
+// shadow — reported 2026-12-30).
 var (
-	version   = "0.5.0-beta.2"
+	version   = "dev"
+	buildDate = "unknown"
 	hostname  string
 	stateDir  string
 	authKey   string
@@ -44,7 +50,7 @@ func main() {
 		os.Exit(0)
 	}
 
-	log.Printf("tailroute-proxy %s", version)
+	log.Printf("tailroute-proxy %s (built %s)", version, buildDate)
 
 	// Validate socks-addr is localhost only
 	if err := validateSocksAddr(socksAddr); err != nil {
