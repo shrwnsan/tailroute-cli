@@ -2,6 +2,19 @@
 
 All notable changes to tailroute CLI are documented in this file.
 
+## [0.9.9] - 2026-12-30
+
+### Added
+- **The proxy resolves `*.ts.net` hostnames itself.** The socks5 layer previously failed every hostname dial with SOCKS5 reply 4 (host unreachable) unless the caller pre-resolved to an IP — only the ssh wrapper did, so curl/proxy users always failed. Resolution now runs netmap-first (the proxy's own tsnet peer table, immune to `/etc/hosts` pins and OS-layer breakage), then quad-100 with loopback answers filtered (a tunnel hosts-pin makes tailscaled answer 127.0.0.1 for the pinned name), then the system resolver. Public Funnel answers are preserved, IPv4 preferred, and a dialer-side fallback covers anything that still arrives unresolved. Verified live: hostname dials 200/302 for two peers with a tunnel hosts-pin active and no `/etc/resolver` overrides.
+- **Optional dial probe for the proxy monitor.** Set `PROXY_MONITOR_PROBE_TARGET` (host:port of a tailnet peer with a reliably open port, e.g. an always-on SSH box) and a live proxy that fails a real SOCKS5 CONNECT is treated as crashed and restarted through the standard backoff and 3-in-60s window. The ratified PID-liveness contract is unchanged when unset. Found the hard way: the monitor reported healthy through a wedged proxy whose dials were all dead (2026-12-16 incident).
+
+### Fixed
+- **tsnet hostname resolution and a stale dependency.** tsnet's built-in resolver fails MagicDNS lookups on the vendored build, and the pinned `tailscale.com` v1.96.3 no longer compiles at all (broken `go-json-experiment` snapshot). `tailscale.com` is now v1.106.8, aligned with the deployed CLI, and resolution no longer depends on tsnet's broken table.
+- **Honest proxy version fallback.** `proxy/build.sh` injects version and build date via ldflags, but the source hardcoded a stale beta string and never declared the build-date variable, so bare `go build` reported `0.5.0-beta.2` while the released artifact reported `v0.9.8`, and the date injection was a silent no-op. The fallback is now `dev`, the build date is captured and logged at startup, and release builds report the injected version.
+
+### Changed
+- Tests: 667 → 671 (hermetic socks5 resolution matrix with injected fake lookups — passthrough, IPv4 preference, loopback-poison rejection, Funnel-answer preservation; monitor dial-probe tick behavior including probe-failure restart wiring; proxy version/build-date reporting).
+
 ## [0.9.8] - 2026-11-17
 
 ### Added
